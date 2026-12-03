@@ -4,7 +4,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema
 } from '@modelcontextprotocol/sdk/types.js'
-import { CommaxApi } from './api.js'
+import { createProvider } from './providers/index.js'
 import {
   handleListDevices, handleControlSwitch, handleControlThermostat,
   handleControlVentilation, handleReadAirQuality, handleReadMeters,
@@ -20,7 +20,7 @@ if (!username || !password) {
   process.exit(1)
 }
 
-const api = new CommaxApi(username, password)
+const api = await createProvider({ username, password })
 
 const server = new Server(
   { name: 'commax-mcp', version: '1.0.0' },

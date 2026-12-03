@@ -32,6 +32,30 @@ describe('CommaxApi.authenticate', () => {
     expect(api.gatewayNo).toBe('gw-no-123')
   })
 
+  const authOk = {
+    ok: true,
+    json: async () => ({ access_token: 't', server: { iot: { ip: 'x', port: 1 } }, user: { resourceNo: 'r' } })
+  }
+
+  it('reads gatewayNo from wrapped { gateways: { gateway: [...] } } shape', async () => {
+    mockFetch
+      .mockResolvedValueOnce(authOk)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ gateways: { gateway: [{ gatewayNo: 'gw-w' }] } }) })
+
+    const api = new CommaxApi('user', 'pass')
+    await api.authenticate()
+    expect(api.gatewayNo).toBe('gw-w')
+  })
+
+  it('throws a clear error when the account has no gateway', async () => {
+    mockFetch
+      .mockResolvedValueOnce(authOk)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ gateways: { gateway: [] } }) })
+
+    const api = new CommaxApi('user', 'pass')
+    await expect(api.authenticate()).rejects.toThrow('No gateway found')
+  })
+
   it('throws on auth failure', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: false,

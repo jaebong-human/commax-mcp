@@ -28,6 +28,19 @@
       },
       "password": {
         "type": "string"
+      },
+      "provider": {
+        "type": "string",
+        "enum": ["auto", "cloud", "local"],
+        "default": "auto"
+      },
+      "localTransport": {
+        "type": "string",
+        "enum": ["direct", "relay"],
+        "default": "direct"
+      },
+      "homeHost": {
+        "type": "string"
       }
     },
     "required": ["username", "password"]
@@ -41,6 +54,18 @@
       "label": "Commax account password",
       "placeholder": "your_password",
       "sensitive": true
+    },
+    "provider": {
+      "label": "백엔드 선택",
+      "placeholder": "auto (자동 감지) / cloud (COMMAX IoT) / local (코맥스 스마트 홈)"
+    },
+    "localTransport": {
+      "label": "로컬 전송 방식",
+      "placeholder": "direct (집 와이파이, 권장) / relay (외부망, 단지 릴레이)"
+    },
+    "homeHost": {
+      "label": "댁내 기기 서버 주소 (선택)",
+      "placeholder": "미입력 시 로그인 응답의 home 주소 사용"
     }
   }
 }

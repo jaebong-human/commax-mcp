@@ -1,6 +1,7 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { Type } from "@sinclair/typebox";
-import { CommaxApi } from "./api.js";
+import { createProvider } from "./providers/index.js";
+import type { SmartHomeProvider } from "./providers/types.js";
 import {
   handleListDevices, handleControlSwitch, handleControlThermostat,
   handleControlVentilation, handleReadAirQuality, handleReadMeters,
@@ -8,14 +9,20 @@ import {
   handleListScenes, handleExecuteScene, handleCreateScene
 } from "./tools.js";
 
-let api: CommaxApi | null = null;
+let apiPromise: Promise<SmartHomeProvider> | null = null;
 
-function getApi(pluginApi: any): CommaxApi {
-  if (!api) {
+function getApi(pluginApi: any): Promise<SmartHomeProvider> {
+  if (!apiPromise) {
     const config = pluginApi.getConfig();
-    api = new CommaxApi(config.username, config.password);
+    apiPromise = createProvider({
+      username: config.username,
+      password: config.password,
+      provider: config.provider,
+      localTransport: config.localTransport,
+      homeHost: config.homeHost
+    });
   }
-  return api;
+  return apiPromise;
 }
 
 export default definePluginEntry({
@@ -30,7 +37,7 @@ export default definePluginEntry({
       description: "집의 모든 IoT 기기 목록과 현재 상태를 반환합니다.",
       parameters: Type.Object({}),
       async execute() {
-        const text = await handleListDevices(getApi(pluginApi));
+        const text = await handleListDevices(await getApi(pluginApi));
         return { content: [{ type: "text", text }] };
       },
     });
@@ -44,7 +51,7 @@ export default definePluginEntry({
         value: Type.Union([Type.Literal("on"), Type.Literal("off")], { description: "켜기/끄기" }),
       }),
       async execute(_id, params) {
-        const text = await handleControlSwitch(getApi(pluginApi), params);
+        const text = await handleControlSwitch(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });
@@ -59,7 +66,7 @@ export default definePluginEntry({
         temperature: Type.Optional(Type.Number({ description: "설정 온도 (5–40°C)" })),
       }),
       async execute(_id, params) {
-        const text = await handleControlThermostat(getApi(pluginApi), params);
+        const text = await handleControlThermostat(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });
@@ -76,7 +83,7 @@ export default definePluginEntry({
         timer: Type.Optional(Type.Number({ description: "타이머 (0, 30, 60, 90분)" })),
       }),
       async execute(_id, params) {
-        const text = await handleControlVentilation(getApi(pluginApi), params);
+        const text = await handleControlVentilation(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });
@@ -87,7 +94,7 @@ export default definePluginEntry({
       description: "실내 공기질을 조회합니다 (CO2, PM2.5, PM10).",
       parameters: Type.Object({}),
       async execute() {
-        const text = await handleReadAirQuality(getApi(pluginApi));
+        const text = await handleReadAirQuality(await getApi(pluginApi));
         return { content: [{ type: "text", text }] };
       },
     });
@@ -98,7 +105,7 @@ export default definePluginEntry({
       description: "실시간 검침 데이터를 조회합니다 (전기, 수도, 가스, 온수, 난방열량).",
       parameters: Type.Object({}),
       async execute() {
-        const text = await handleReadMeters(getApi(pluginApi));
+        const text = await handleReadMeters(await getApi(pluginApi));
         return { content: [{ type: "text", text }] };
       },
     });
@@ -114,7 +121,7 @@ export default definePluginEntry({
         threshold: Type.Optional(Type.Number({ description: "대기전력 차단 임계값 (W)" })),
       }),
       async execute(_id, params) {
-        const text = await handleControlStandbyPower(getApi(pluginApi), params);
+        const text = await handleControlStandbyPower(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });
@@ -127,7 +134,7 @@ export default definePluginEntry({
         value: Type.Literal("lock", { description: "잠금" }),
       }),
       async execute(_id, params) {
-        const text = await handleControlGasLock(getApi(pluginApi), params);
+        const text = await handleControlGasLock(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });
@@ -140,7 +147,7 @@ export default definePluginEntry({
         value: Type.Union([Type.Literal("on"), Type.Literal("off")], { description: "점등/소등" }),
       }),
       async execute(_id, params) {
-        const text = await handleControlMasterLight(getApi(pluginApi), params);
+        const text = await handleControlMasterLight(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });
@@ -151,7 +158,7 @@ export default definePluginEntry({
       description: "등록된 씬(자동화) 목록을 조회합니다.",
       parameters: Type.Object({}),
       async execute() {
-        const text = await handleListScenes(getApi(pluginApi));
+        const text = await handleListScenes(await getApi(pluginApi));
         return { content: [{ type: "text", text }] };
       },
     });
@@ -164,7 +171,7 @@ export default definePluginEntry({
         id: Type.String({ description: "씬 ID 또는 이름" }),
       }),
       async execute(_id, params) {
-        const text = await handleExecuteScene(getApi(pluginApi), params);
+        const text = await handleExecuteScene(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });
@@ -185,7 +192,7 @@ export default definePluginEntry({
         ),
       }),
       async execute(_id, params) {
-        const text = await handleCreateScene(getApi(pluginApi), params);
+        const text = await handleCreateScene(await getApi(pluginApi), params);
         return { content: [{ type: "text", text }] };
       },
     });

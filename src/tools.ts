@@ -1,6 +1,6 @@
-import type { CommaxApi, SceneAction } from './api.js'
+import { type SmartHomeProvider, type SceneAction, UnsupportedFeatureError } from './providers/types.js'
 
-export async function handleListDevices(api: CommaxApi): Promise<string> {
+export async function handleListDevices(api: SmartHomeProvider): Promise<string> {
   const devices = await api.listDevices()
   if (devices.length === 0) return 'No devices found.'
 
@@ -13,7 +13,7 @@ export async function handleListDevices(api: CommaxApi): Promise<string> {
 }
 
 export async function handleControlSwitch(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { name: string; value: 'on' | 'off' }
 ): Promise<string> {
   const devices = await api.listDevices()
@@ -32,7 +32,7 @@ export async function handleControlSwitch(
 }
 
 export async function handleControlThermostat(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { name: string; mode?: 'on' | 'off'; temperature?: number }
 ): Promise<string> {
   if (args.temperature !== undefined && (args.temperature < 5 || args.temperature > 40)) {
@@ -70,7 +70,7 @@ export async function handleControlThermostat(
 }
 
 export async function handleControlVentilation(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { name: string; power?: 'on' | 'off'; speed?: 'low' | 'medium' | 'high'; mode?: 'bypass' | 'manual'; timer?: number }
 ): Promise<string> {
   const devices = await api.listDevices()
@@ -113,7 +113,7 @@ export async function handleControlVentilation(
   return `${args.name}: ${results.join(', ')}`
 }
 
-export async function handleReadAirQuality(api: CommaxApi): Promise<string> {
+export async function handleReadAirQuality(api: SmartHomeProvider): Promise<string> {
   const devices = await api.listDevices()
   const sensor = devices.find(d => d.rootDevice === 'measurementSensors')
   if (!sensor) return 'No air quality sensor found.'
@@ -125,7 +125,7 @@ export async function handleReadAirQuality(api: CommaxApi): Promise<string> {
   return `공기질 현황:\n  CO2: ${co2} ppm\n  PM2.5: ${pm25} µg/m³\n  PM10: ${pm10} µg/m³`
 }
 
-export async function handleReadMeters(api: CommaxApi): Promise<string> {
+export async function handleReadMeters(api: SmartHomeProvider): Promise<string> {
   const devices = await api.listDevices()
   const meter = devices.find(d => d.rootDevice === 'meter')
   if (!meter) return 'No meter found.'
@@ -140,7 +140,7 @@ export async function handleReadMeters(api: CommaxApi): Promise<string> {
 }
 
 export async function handleControlStandbyPower(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { name: string; power?: 'on' | 'off'; mode?: 'auto' | 'manual'; threshold?: number }
 ): Promise<string> {
   const devices = await api.listDevices()
@@ -179,7 +179,7 @@ export async function handleControlStandbyPower(
 }
 
 export async function handleControlGasLock(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { value: 'lock' }
 ): Promise<string> {
   const devices = await api.listDevices()
@@ -194,7 +194,7 @@ export async function handleControlGasLock(
 }
 
 export async function handleControlMasterLight(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { value: 'on' | 'off' }
 ): Promise<string> {
   const devices = await api.listDevices()
@@ -208,7 +208,8 @@ export async function handleControlMasterLight(
   return `일괄 소등: ${args.value === 'off' ? '전체 소등' : '전체 점등'}`
 }
 
-export async function handleListScenes(api: CommaxApi): Promise<string> {
+export async function handleListScenes(api: SmartHomeProvider): Promise<string> {
+  if (!api.listScenes) throw new UnsupportedFeatureError('씬 조회', api.kind)
   const scenes = await api.listScenes()
   if (scenes.length === 0) return 'No scenes found.'
 
@@ -223,9 +224,10 @@ export async function handleListScenes(api: CommaxApi): Promise<string> {
 }
 
 export async function handleExecuteScene(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { id: string }
 ): Promise<string> {
+  if (!api.listScenes || !api.executeScene) throw new UnsupportedFeatureError('씬 실행', api.kind)
   const scenes = await api.listScenes()
   const scene = scenes.find(s => s.id === args.id || s.name === args.id)
   if (!scene) throw new Error(`Scene not found: ${args.id}`)
@@ -235,11 +237,12 @@ export async function handleExecuteScene(
 }
 
 export async function handleCreateScene(
-  api: CommaxApi,
+  api: SmartHomeProvider,
   args: { name: string; devices: Array<{ name: string; sort: string; value: string }> }
 ): Promise<string> {
+  if (!api.createScene) throw new UnsupportedFeatureError('씬 생성', api.kind)
   const allDevices = await api.listDevices()
-  const gatewayNo = (api as any).gatewayNo as string
+  const gatewayNo = api.gatewayNo ?? ''
 
   const actions: SceneAction[] = args.devices.map(d => {
     const device = allDevices.find(dev => dev.nickname === d.name)
