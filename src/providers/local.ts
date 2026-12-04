@@ -80,70 +80,110 @@ export interface LocalProviderOptions {
   homeHost?: string
 }
 
+// --- item response shape -------------------------------------------------
+//
+// get{Type}Item returns a STRUCTURED XML struct, not a '&'-delimited string.
+// (The '&' layout only existed inside libsmartHomeDS.so, which parses this XML
+// and re-flattens it for the Java layer.) Example (boiler):
+//
+//   <return xsi:type="ns:boiler">
+//     <dev>boiler</dev><proto>protoCommax</proto><intf>intfRS485</intf>
+//     <order>0</order><devBoilerProperty>...</devBoilerProperty>
+//     <boilerZoneName>거실</boilerZoneName>
+//     <boilerRequestedTemperature>22</boilerRequestedTemperature>
+//     <boilerCurrentTemperature>21</boilerCurrentTemperature>
+//     <model>model-boiler-Rinnai</model>
+//     <boilerPower>boilerPower-On</boilerPower>
+//     <boilerHeatingPower>boilerHeatingPower-Off</boilerHeatingPower>
+//     <boilerDevError>devError-no</boilerDevError><func>f-boilerPower</func>
+//   </return>
+//
+// So items are parsed from NAMED elements, and the index parameter is `order`.
+
+/** A flat element map of one item's <return> children. */
+type ItemMap = Record<string, string>
+
+/** Boolean enum convention: values end in `-On` / `-Off` (e.g. boilerPower-On). */
+function enumOn(v: string | undefined): boolean {
+  return /-On$/i.test((v ?? '').trim())
+}
+
+/** First element whose name ends with `suffix` (case-insensitive). */
+function pick(m: ItemMap, suffix: string): string | undefined {
+  const k = Object.keys(m).find(k => k.toLowerCase().endsWith(suffix.toLowerCase()))
+  return k ? m[k] : undefined
+}
+
+/** 'Light' -> 'light', 'ReadyPowerShoutOffSwitch' -> 'readyPowerShoutOffSwitch'. */
+function lowerFirst(s: string): string {
+  return s.charAt(0).toLowerCase() + s.slice(1)
+}
+
 /** Device types exposed by the urn:cds service, with how they map to the common model. */
 interface DeviceTypeSpec {
   /** SOAP base name, e.g. 'Light' -> getLightCount / getLightItem / setLight. */
   soap: string
   rootDevice: string
-  /** Build a common nickname for item #index. */
-  nickname: (index: number, fields: string[]) => string
-  /** Map one '&'-delimited item payload to common subDevices. */
-  toSubDevices: (fields: string[]) => Device['subDevice']
+  /**
+   * Live-confirmed against a real complex. Only `Boiler` is confirmed so far;
+   * other types use name-suffix heuristics until a real item dump is captured.
+   */
+  confirmed: boolean
+  /** Build a common nickname from the item's element map. */
+  nickname: (index: number, m: ItemMap) => string
+  /** Map one item's element map to common subDevices. */
+  toSubDevices: (m: ItemMap, index: number) => Device['subDevice']
 }
 
 const DEVICE_TYPES: DeviceTypeSpec[] = [
   {
+    soap: 'Boiler',
+    rootDevice: 'thermostat',
+    confirmed: true,
+    nickname: (i, m) => m.boilerZoneName?.trim() || `보일러 ${String(i + 1).padStart(2, '0')}`,
+    toSubDevices: (m, i) => [
+      { subUuid: `Boiler:${i}`, sort: 'thermostatMode', value: enumOn(m.boilerPower) ? 'heat' : 'off' },
+      { subUuid: `Boiler:${i}`, sort: 'thermostatSetpoint', value: m.boilerRequestedTemperature ?? '' },
+      { subUuid: `Boiler:${i}`, sort: 'thermostatCurrent', value: m.boilerCurrentTemperature ?? '' }
+    ]
+  },
+  {
     soap: 'Light',
     rootDevice: 'switch',
-    nickname: (i, f) => f[8]?.trim() || f[9]?.trim() || `조명 ${String(i + 1).padStart(2, '0')}`,
-    // EntryLight fields: [0]dev [1]proto [2]intf [3]order [4]dimmableLevel
-    //                    [5]model [6]lightPower(0/1) [7]switchMode [8]zoneMain [9]zoneSub
-    toSubDevices: f => [{ subUuid: f[0] ?? '', sort: 'switchBinary', value: f[6] === '1' ? 'on' : 'off' }]
+    confirmed: false,
+    nickname: (i, m) => pick(m, 'ZoneName')?.trim() || `조명 ${String(i + 1).padStart(2, '0')}`,
+    toSubDevices: (m, i) => [{ subUuid: `Light:${i}`, sort: 'switchBinary', value: enumOn(pick(m, 'Power')) ? 'on' : 'off' }]
   },
   {
     soap: 'GasValve',
     rootDevice: 'lock',
+    confirmed: false,
     nickname: (i) => `가스밸브 ${String(i + 1).padStart(2, '0')}`,
-    // EntryGasValve: [0]dev [1]proto [2]intf [3]order [4]model [5]gvDo(0/1) [6]alarm [7]devErr [8]func
-    toSubDevices: f => [{ subUuid: f[0] ?? '', sort: 'gasLock', value: f[5] === '1' ? 'open' : 'lock' }]
-  },
-  {
-    soap: 'Boiler',
-    rootDevice: 'thermostat',
-    nickname: (i) => `보일러 ${String(i + 1).padStart(2, '0')}`,
-    // EntryHeatingController: [0]dev [1]proto [2]intf [3]order [4]model
-    //   [5]boilerPower(0/1) [6]currentTemp [7]setTemp [8]dipSwitchMode [9]awayMode(4/5) ...
-    toSubDevices: f => [
-      { subUuid: f[0] ?? '', sort: 'thermostatMode', value: f[5] === '1' ? 'heat' : 'off' },
-      { subUuid: f[0] ?? '', sort: 'thermostatSetpoint', value: f[7] ?? '' },
-      { subUuid: f[0] ?? '', sort: 'thermostatCurrent', value: f[6] ?? '' }
-    ]
+    toSubDevices: (m, i) => [{ subUuid: `GasValve:${i}`, sort: 'gasLock', value: enumOn(pick(m, 'Do')) ? 'open' : 'lock' }]
   },
   {
     soap: 'FanSystem',
     rootDevice: 'switch',
+    confirmed: false,
     nickname: (i) => `환기 ${String(i + 1).padStart(2, '0')}`,
-    // FanSystemData: [0]dev [1]proto [2]intf [3]order [4]model [5]power(0/1) [6]speed ...
-    toSubDevices: f => [
-      { subUuid: f[0] ?? '', sort: 'switchBinary', value: f[5] === '1' ? 'on' : 'off' },
-      { subUuid: f[0] ?? '', sort: 'fanSpeed', value: f[6] ?? '' }
-    ]
+    toSubDevices: (m, i) => [{ subUuid: `FanSystem:${i}`, sort: 'switchBinary', value: enumOn(pick(m, 'Power')) ? 'on' : 'off' }]
   },
   {
     soap: 'ReadyPowerShoutOffSwitch',
     rootDevice: 'switch',
+    confirmed: false,
     nickname: (i) => `대기전력 ${String(i + 1).padStart(2, '0')}`,
-    toSubDevices: f => [{ subUuid: f[0] ?? '', sort: 'switchBinary', value: f[5] === '1' ? 'on' : 'off' }]
+    toSubDevices: (m, i) => [{ subUuid: `ReadyPowerShoutOffSwitch:${i}`, sort: 'switchBinary', value: enumOn(pick(m, 'Power')) ? 'on' : 'off' }]
   },
   {
     soap: 'EnvSensor',
     rootDevice: 'measurementSensors',
+    confirmed: false,
     nickname: (i) => `환경센서 ${String(i + 1).padStart(2, '0')}`,
-    // EnvSensorData: [0]dev [1]proto [2]intf [3]order [4]model [5]co2 [6]pm2.5 [7]pm10 ...
-    toSubDevices: f => [
-      { subUuid: f[0] ?? '', sort: 'co2', value: f[5] ?? '' },
-      { subUuid: f[0] ?? '', sort: 'airQuality2.5', value: f[6] ?? '' },
-      { subUuid: f[0] ?? '', sort: 'airQuality10', value: f[7] ?? '' }
+    toSubDevices: (m, i) => [
+      { subUuid: `EnvSensor:${i}`, sort: 'co2', value: pick(m, 'co2') ?? '' },
+      { subUuid: `EnvSensor:${i}`, sort: 'airQuality2.5', value: pick(m, 'dust') ?? '' },
+      { subUuid: `EnvSensor:${i}`, sort: 'airQuality10', value: pick(m, 'dust10') ?? '' }
     ]
   }
 ]
@@ -367,30 +407,44 @@ export class LocalProvider implements SmartHomeProvider {
     })
   }
 
-  /** Extract the text of the first `<out>` element (item payloads live there). */
-  private parseOut(xml: string): string {
-    return /<out[^>]*>([\s\S]*?)<\/out>/.exec(xml)?.[1]?.trim() ?? ''
-  }
-
-  /** Extract an integer-ish named field, e.g. <Count>5</Count>. */
+  /** Extract an integer-ish named field, e.g. <Count>5</Count> or <out>4</out>. */
   private parseField(xml: string, field: string): string {
     return new RegExp(`<${field}[^>]*>([\\s\\S]*?)</${field}>`).exec(xml)?.[1]?.trim() ?? ''
   }
 
+  /** Inner XML of the item struct: the first <return>...</return> (gSOAP RPC result). */
+  private parseReturn(xml: string): string {
+    return /<return[^>]*>([\s\S]*?)<\/return>/.exec(xml)?.[1]?.trim() ?? ''
+  }
+
+  /** Flatten the direct child elements of the item struct into a name->text map. */
+  private parseItemMap(xml: string): ItemMap {
+    const scope = this.parseReturn(xml) || xml
+    const map: ItemMap = {}
+    const re = /<([A-Za-z_][\w.-]*)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(scope))) {
+      // Keep the first occurrence (outermost); nested children may repeat names.
+      if (!(m[1] in map)) map[m[1]] = m[2].trim()
+    }
+    return map
+  }
+
   private async getCount(soap: string): Promise<number> {
+    // Count takes a single `in` int (verified live: getBoilerCount -> <out>4</out>).
     const xml = await this.soapCall(`get${soap}Count`, [{ name: 'in', value: 0 }])
-    const n = this.parseField(xml, 'Count') || this.parseOut(xml)
+    const n = this.parseField(xml, 'Count') || this.parseField(xml, 'out')
     const parsed = parseInt(n, 10)
     return Number.isFinite(parsed) ? parsed : 0
   }
 
-  private async getItem(soap: string, index: number): Promise<string[]> {
-    const xml = await this.soapCall(`get${soap}Item`, [
-      { name: 'in', value: 0 },
-      { name: 'dev', value: index }
-    ])
-    const payload = this.parseOut(xml)
-    return payload ? payload.split('&') : []
+  /**
+   * Fetch one item. The request takes a SINGLE int element named `order` (the
+   * index) — NOT `in`+`dev`. Verified in libsmartHomeDS.so: every get*Item stub
+   * serializes the index into an `<order>` element.
+   */
+  private async getItemXml(soap: string, index: number): Promise<string> {
+    return this.soapCall(`get${soap}Item`, [{ name: 'order', value: index }])
   }
 
   // ---- provider API -----------------------------------------------------
@@ -405,18 +459,18 @@ export class LocalProvider implements SmartHomeProvider {
         continue // this complex may not expose this device type
       }
       for (let i = 0; i < count; i++) {
-        let fields: string[] = []
+        let map: ItemMap = {}
         try {
-          fields = await this.getItem(spec.soap, i)
+          map = this.parseItemMap(await this.getItemXml(spec.soap, i))
         } catch {
           continue
         }
-        if (fields.length === 0) continue
+        if (Object.keys(map).length === 0) continue
         devices.push({
           rootUuid: `${spec.soap}:${i}`,
           rootDevice: spec.rootDevice,
-          nickname: spec.nickname(i, fields),
-          subDevice: spec.toSubDevices(fields)
+          nickname: spec.nickname(i, map),
+          subDevice: spec.toSubDevices(map, i)
         })
       }
     }
@@ -429,35 +483,71 @@ export class LocalProvider implements SmartHomeProvider {
     if (!soap || !Number.isFinite(index)) {
       throw new Error(`Unsupported device for local control: ${device.nickname}`)
     }
-
     const sd = device.subDevice[0]
     if (!sd) throw new Error(`No sub-device in command for ${device.nickname}`)
 
-    // Map the common (sort, value) to a urn:cds setter. `func` encodes the action.
-    const func = this.resolveFunc(soap, sd.sort, sd.value)
-    await this.soapCall(`set${soap}`, [
-      { name: 'in', value: 0 },
-      { name: 'dev', value: index },
-      { name: 'func', value: func }
-    ])
+    if (soap === 'Boiler') return this.setBoiler(index, sd.sort, sd.value)
+    if (soap === 'GasValve') {
+      // Safety: opening a gas valve remotely is never exposed. Lock only.
+      if (sd.value === 'open') throw new Error('가스밸브 원격 열기는 지원하지 않습니다(안전).')
+      return this.setGeneric(soap, index, 'gasValveDo-Close', 'f-gasValveDo')
+    }
+    // Light / FanSystem / ReadyPower: single power enum. func names the field.
+    const base = soap === 'FanSystem' ? 'fanSystemDo-Power' : `${lowerFirst(soap)}Power`
+    const val = `${base}-${sd.value === 'on' ? 'On' : 'Off'}`
+    const func = soap === 'FanSystem' ? 'f-fanSystemDo' : `f-${lowerFirst(soap)}Power`
+    return this.setGeneric(soap, index, val, func)
   }
 
-  /** Translate a common (sort,value) into the device service's numeric `func`. */
-  private resolveFunc(soap: string, sort: string, value: string): number {
-    switch (soap) {
-      case 'Light':
-      case 'FanSystem':
-      case 'ReadyPowerShoutOffSwitch':
-        return value === 'on' ? 1 : 0
-      case 'GasValve':
-        return 0 // close/lock only (safety: opening a gas valve remotely is not exposed)
-      case 'Boiler':
-        if (sort === 'thermostatMode') return value === 'off' ? 0 : 1
-        if (sort === 'thermostatSetpoint') return parseInt(value, 10)
-        return 0
-      default:
-        return value === 'on' ? 1 : 0
+  /**
+   * set{Type} is a read-modify-write of the WHOLE item struct, not a single
+   * func int: fetch the current item, override the target field + `func`, and
+   * send every element back. Element names/enum values are string enums
+   * (e.g. boilerPower-On, func=f-boilerPower). The exact request serialization
+   * is NOT yet live-verified for set — reads are. Keep this behind a real test.
+   */
+  private async setBoiler(index: number, sort: string, value: string): Promise<void> {
+    const m = this.parseItemMap(await this.getItemXml('Boiler', index))
+    if (Object.keys(m).length === 0) throw new Error(`보일러 ${index} 조회 실패`)
+
+    let func = 'f-boilerPower'
+    if (sort === 'thermostatMode') {
+      m.boilerPower = value === 'off' ? 'boilerPower-Off' : 'boilerPower-On'
+      func = 'f-boilerPower'
+    } else if (sort === 'thermostatSetpoint') {
+      m.boilerRequestedTemperature = String(parseInt(value, 10))
+      func = 'f-boilerRequestedTemperature'
+    } else {
+      throw new Error(`보일러 미지원 명령: ${sort}`)
     }
+    m.func = func
+
+    // Serialize in the struct's declared order (from libsmartHomeDS.so).
+    const order = [
+      'order', 'dev', 'proto', 'intf', 'model', 'func', 'devBoilerProperty',
+      'boilerZoneName', 'boilerRequestedTemperature', 'boilerCurrentTemperature',
+      'boilerHeatingWaterTemperature', 'boilerPower', 'boilerHeatingPower',
+      'boilerOutMode', 'boilerDipSwitchMode', 'boilerDevError'
+    ]
+    const intEls = new Set([
+      'order', 'boilerRequestedTemperature', 'boilerCurrentTemperature', 'boilerHeatingWaterTemperature'
+    ])
+    const params = order
+      .filter(name => name in m)
+      .map(name => ({ name, value: intEls.has(name) ? parseInt(m[name] || '0', 10) : m[name] }))
+    await this.soapCall('setBoiler', params)
+  }
+
+  /** Single-element setter for on/off-style devices (unverified for set). */
+  private async setGeneric(soap: string, index: number, doValue: string, func: string): Promise<void> {
+    const m = this.parseItemMap(await this.getItemXml(soap, index))
+    const params: Array<{ name: string; value: string | number }> = [{ name: 'order', value: index }]
+    if (m.dev) params.push({ name: 'dev', value: m.dev })
+    params.push({ name: 'func', value: func })
+    // Carry the chosen action value under a `*Do`/`*Power` element name if known.
+    const doKey = Object.keys(m).find(k => /Do$|Power$/.test(k)) ?? 'func'
+    params.push({ name: doKey, value: doValue })
+    await this.soapCall(`set${soap}`, params)
   }
 
   // ---- CCTV (urn:cmds @ ls:29730) --------------------------------------
