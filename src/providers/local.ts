@@ -7,27 +7,43 @@
 //                code / ls (complex local server) / home (in-home server) /
 //                dong / ho / mac / ssl.  [VERIFIED against a real account]
 //
-//   2. Transport (gSOAP): POST http://{host}:{port}
-//                body = SOAP 1.1 envelope, method element in its namespace.
-//                The app reaches the in-home device server either:
-//                  - direct : on the home LAN -> http://{home}:29700   (recommended)
-//                  - relay  : off-site, through the complex relay
-//                             http://{ls}:29730 with an HTTP `proxy` header.
-//                The `proxy`-header relay was VERIFIED with the CCTV service
-//                (urn:cmds getCHCount -> real response). The device service
-//                (urn:cds) answers on home:29700 and is best reached from the
-//                home LAN; the off-site relay path additionally needs the
-//                relay's proxy handling, so `direct` is the default.
+//   2. Transport: SOAP 1.1 envelope, method element in its namespace.
+//                The in-home device server (urn:cds) is reached two ways, and
+//                the two Commax services use DIFFERENT relay mechanisms:
+//
+//                  - direct : on the home LAN -> POST http://{home}:29700
+//                             (plain POST, no proxy). Default.
+//
+//                  - relay  : off-site, through the complex relay, which is a
+//                             classic HTTP FORWARD PROXY (not a `proxy`-header
+//                             endpoint). Open a TCP socket to {ls}:30128 and
+//                             send an absolute-URI request whose target is the
+//                             in-home server:
+//                                 POST http://{home}:29700 HTTP/1.1
+//                                 Proxy-Authorization: Basic base64(user:pass)
+//                             The proxy forwards it to {home}:29700. The relay
+//                             port (30128), the absolute-URI form and the
+//                             built-in proxy credentials are taken verbatim
+//                             from libsmartHomeDS.so (gSOAP soap.proxy_host /
+//                             proxy_port / proxy_userid / proxy_passwd, set in
+//                             every get*Count / get*Item / set* path).
+//
+//                NOTE: ls:29730 + an HTTP `proxy` header is the CCTV relay only
+//                (urn:cmds, handled by the complex server itself). Sending a
+//                urn:cds request there makes the CCTV service answer with
+//                "Method '...' not implemented" — it is the wrong relay.
 //
 //   3. Services:
-//        - urn:cds  @ home:29700  -> devices (light, boiler, gasvalve,
-//                                    fansystem, envsensor, readypower, ...)
-//        - urn:cmds @ ls:29730    -> CCTV / DVR channel info
+//        - urn:cds  @ home:29700 (direct) or via {ls}:30128 forward proxy
+//                   -> devices (light, boiler, gasvalve, fansystem,
+//                      envsensor, readypower, ...)
+//        - urn:cmds @ ls:29730 with `proxy: {ls}` header -> CCTV / DVR info
 //
 // Envelope / method names / param element names (`in`, `dev`, `func`, `order`,
 // `ch`, `out`) and the '&'-delimited item payloads are taken from the app's
 // Java entry classes and the native libsmartHomeDS symbol table.
 
+import net from 'node:net'
 import type { Device, SmartHomeProvider } from './types.js'
 
 const RUVIE_AUTH = 'https://www.ruvie.co.kr/app/login/ruvie_new.php'
@@ -35,7 +51,14 @@ const RUVIE_TYPE = 'https://www.ruvie.co.kr/app/login/type_new.php'
 const USER_AGENT = 'com.commax.ruvie/android/12001'
 const NS_DEVICE = 'urn:cds'
 const DEVICE_PORT = 29700
-const RELAY_PORT = 29730
+// CCTV (urn:cmds) relay: POST to this port with a `proxy: {ls}` header.
+const CCTV_RELAY_PORT = 29730
+// Device (urn:cds) relay: {ls} is a forward proxy on this port.
+const DEVICE_RELAY_PROXY_PORT = 30128
+// Built-in forward-proxy credentials, hardcoded in libsmartHomeDS.so
+// (gSOAP proxy_userid / proxy_passwd). Shared by all units, not per-account.
+const DEVICE_RELAY_PROXY_USER = 'hajari'
+const DEVICE_RELAY_PROXY_PASS = 'wlzlal'
 
 export interface LocalSession {
   code: string
@@ -127,6 +150,22 @@ const DEVICE_TYPES: DeviceTypeSpec[] = [
 
 function xmlEscape(s: string): string {
   return s.replace(/[<>&'"]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]!))
+}
+
+/** Decode an HTTP/1.1 `Transfer-Encoding: chunked` body. */
+function dechunk(body: string): string {
+  let out = ''
+  let i = 0
+  while (i < body.length) {
+    const nl = body.indexOf('\r\n', i)
+    if (nl < 0) break
+    const size = parseInt(body.slice(i, nl).trim().split(';')[0], 16)
+    if (!Number.isFinite(size) || size <= 0) break
+    const start = nl + 2
+    out += body.slice(start, start + size)
+    i = start + size + 2 // skip chunk data + trailing CRLF
+  }
+  return out
 }
 
 export class LocalProvider implements SmartHomeProvider {
@@ -239,26 +278,93 @@ export class LocalProvider implements SmartHomeProvider {
       `<v:Header /><v:Body><n0:${method} id="o0" c:root="1" xmlns:n0="${NS_DEVICE}">` +
       `${body}</n0:${method}></v:Body></v:Envelope>`
 
-    let url: string
-    const headers: Record<string, string> = { 'Content-Type': 'text/xml; charset=utf-8' }
+    const host = this.homeHostOverride ?? session.home
 
     if (this.transport === 'relay') {
-      // Off-site: hit the complex relay, which forwards to the in-home server.
-      url = `http://${session.ls}:${RELAY_PORT}`
-      headers.proxy = session.ls
-    } else {
-      // On the home LAN: talk straight to the in-home device server.
-      const host = this.homeHostOverride ?? session.home
-      url = `http://${host}:${DEVICE_PORT}`
+      // Off-site: {ls} is a forward proxy that reaches the in-home server.
+      return this.relaySoapPost(session.ls, host, DEVICE_PORT, envelope, method)
     }
 
-    const res = await fetch(url, { method: 'POST', headers, body: envelope })
+    // On the home LAN: talk straight to the in-home device server.
+    const res = await fetch(`http://${host}:${DEVICE_PORT}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/xml; charset=utf-8' },
+      body: envelope
+    })
     const text = await res.text()
     if (!res.ok) {
       const fault = /<faultstring>(.*?)<\/faultstring>/.exec(text)?.[1]
       throw new Error(`SOAP ${method} failed (${res.status})${fault ? `: ${fault}` : ''}`)
     }
     return text
+  }
+
+  /**
+   * POST a SOAP envelope through the complex forward proxy ({ls}:30128) to the
+   * in-home device server ({targetHost}:{targetPort}), the way libsmartHomeDS.so
+   * does: an absolute-URI request line plus Proxy-Authorization. fetch() cannot
+   * speak this (no CONNECT, absolute-form), so we drive a raw socket.
+   */
+  private relaySoapPost(
+    proxyHost: string,
+    targetHost: string,
+    targetPort: number,
+    envelope: string,
+    method: string
+  ): Promise<string> {
+    const auth = Buffer.from(`${DEVICE_RELAY_PROXY_USER}:${DEVICE_RELAY_PROXY_PASS}`).toString('base64')
+    const bodyBuf = Buffer.from(envelope, 'utf8')
+    const absoluteUri = `http://${targetHost}:${targetPort}`
+    const request =
+      `POST ${absoluteUri} HTTP/1.1\r\n` +
+      `Host: ${targetHost}:${targetPort}\r\n` +
+      `Proxy-Authorization: Basic ${auth}\r\n` +
+      `User-Agent: ${USER_AGENT}\r\n` +
+      `Content-Type: text/xml; charset=utf-8\r\n` +
+      `Content-Length: ${bodyBuf.length}\r\n` +
+      `Connection: close\r\n\r\n`
+
+    return new Promise<string>((resolve, reject) => {
+      const socket = net.connect({ host: proxyHost, port: DEVICE_RELAY_PROXY_PORT })
+      const chunks: Buffer[] = []
+      let settled = false
+      const fail = (e: Error) => {
+        if (settled) return
+        settled = true
+        socket.destroy()
+        reject(e)
+      }
+
+      socket.setTimeout(20_000, () => fail(new Error(`SOAP ${method} relay timed out`)))
+      socket.on('error', fail)
+      socket.on('connect', () => {
+        socket.write(request)
+        socket.write(bodyBuf)
+      })
+      socket.on('data', c => chunks.push(c))
+      socket.on('close', () => {
+        if (settled) return
+        settled = true
+        const raw = Buffer.concat(chunks).toString('utf8')
+        const sep = raw.indexOf('\r\n\r\n')
+        const headerBlock = sep >= 0 ? raw.slice(0, sep) : raw
+        let body = sep >= 0 ? raw.slice(sep + 4) : ''
+        const statusLine = headerBlock.split('\r\n')[0] ?? ''
+        const status = parseInt(statusLine.split(/\s+/)[1] ?? '0', 10)
+
+        if (/\btransfer-encoding:\s*chunked/i.test(headerBlock)) {
+          body = dechunk(body)
+        }
+        if (status === 407) {
+          return reject(new Error(`SOAP ${method} relay rejected proxy auth (407)`))
+        }
+        if (status && (status < 200 || status >= 300)) {
+          const fault = /<faultstring>(.*?)<\/faultstring>/.exec(body)?.[1]
+          return reject(new Error(`SOAP ${method} failed (${status})${fault ? `: ${fault}` : ''}`))
+        }
+        resolve(body)
+      })
+    })
   }
 
   /** Extract the text of the first `<out>` element (item payloads live there). */
@@ -366,7 +472,7 @@ export class LocalProvider implements SmartHomeProvider {
       'xmlns:v="http://schemas.xmlsoap.org/soap/envelope/">' +
       '<v:Header /><v:Body><n0:getCHCount id="o0" c:root="1" xmlns:n0="urn:cmds">' +
       '<in i:type="int">0</in></n0:getCHCount></v:Body></v:Envelope>'
-    const res = await fetch(`http://${session.ls}:${RELAY_PORT}`, {
+    const res = await fetch(`http://${session.ls}:${CCTV_RELAY_PORT}`, {
       method: 'POST',
       headers: { 'Content-Type': 'text/xml; charset=utf-8', proxy: session.ls },
       body: envelope
