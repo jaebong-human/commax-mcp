@@ -114,11 +114,6 @@ function pick(m: ItemMap, suffix: string): string | undefined {
   return k ? m[k] : undefined
 }
 
-/** 'Light' -> 'light', 'ReadyPowerShoutOffSwitch' -> 'readyPowerShoutOffSwitch'. */
-function lowerFirst(s: string): string {
-  return s.charAt(0).toLowerCase() + s.slice(1)
-}
-
 /** Device types exposed by the urn:cds service, with how they map to the common model. */
 interface DeviceTypeSpec {
   /** SOAP base name, e.g. 'Light' -> getLightCount / getLightItem / setLight. */
@@ -129,10 +124,19 @@ interface DeviceTypeSpec {
    * other types use name-suffix heuristics until a real item dump is captured.
    */
   confirmed: boolean
+  /**
+   * First valid `order` index. Boiler items are 1-based (order=0 is an empty
+   * placeholder slot); GasValve and the others are 0-based (order=0 is real).
+   * Live-confirmed: Boiler Count=4 -> real at order 1..4; GasValve Count=1 ->
+   * real at order 0.
+   */
+  indexBase: number
   /** Build a common nickname from the item's element map. */
   nickname: (index: number, m: ItemMap) => string
   /** Map one item's element map to common subDevices. */
   toSubDevices: (m: ItemMap, index: number) => Device['subDevice']
+  /** Treat a fetched item as an empty/placeholder slot to skip (optional guard). */
+  isEmpty?: (m: ItemMap) => boolean
 }
 
 const DEVICE_TYPES: DeviceTypeSpec[] = [
@@ -140,7 +144,9 @@ const DEVICE_TYPES: DeviceTypeSpec[] = [
     soap: 'Boiler',
     rootDevice: 'thermostat',
     confirmed: true,
-    nickname: (i, m) => m.boilerZoneName?.trim() || `보일러 ${String(i + 1).padStart(2, '0')}`,
+    indexBase: 1,
+    isEmpty: m => !m.boilerZoneName?.trim(),
+    nickname: (i, m) => m.boilerZoneName?.trim() || `보일러 ${String(i).padStart(2, '0')}`,
     toSubDevices: (m, i) => [
       { subUuid: `Boiler:${i}`, sort: 'thermostatMode', value: enumOn(m.boilerPower) ? 'heat' : 'off' },
       { subUuid: `Boiler:${i}`, sort: 'thermostatSetpoint', value: m.boilerRequestedTemperature ?? '' },
@@ -151,6 +157,7 @@ const DEVICE_TYPES: DeviceTypeSpec[] = [
     soap: 'Light',
     rootDevice: 'switch',
     confirmed: false,
+    indexBase: 0,
     nickname: (i, m) => pick(m, 'ZoneName')?.trim() || `조명 ${String(i + 1).padStart(2, '0')}`,
     toSubDevices: (m, i) => [{ subUuid: `Light:${i}`, sort: 'switchBinary', value: enumOn(pick(m, 'Power')) ? 'on' : 'off' }]
   },
@@ -158,13 +165,16 @@ const DEVICE_TYPES: DeviceTypeSpec[] = [
     soap: 'GasValve',
     rootDevice: 'lock',
     confirmed: false,
+    indexBase: 0,
     nickname: (i) => `가스밸브 ${String(i + 1).padStart(2, '0')}`,
-    toSubDevices: (m, i) => [{ subUuid: `GasValve:${i}`, sort: 'gasLock', value: enumOn(pick(m, 'Do')) ? 'open' : 'lock' }]
+    // Live sample: control element is `gvDo` with values gvDo-Open / gvDo-Close.
+    toSubDevices: (m, i) => [{ subUuid: `GasValve:${i}`, sort: 'gasLock', value: /-Open$/i.test(pick(m, 'gvDo') ?? pick(m, 'Do') ?? '') ? 'open' : 'lock' }]
   },
   {
     soap: 'FanSystem',
     rootDevice: 'switch',
     confirmed: false,
+    indexBase: 0,
     nickname: (i) => `환기 ${String(i + 1).padStart(2, '0')}`,
     toSubDevices: (m, i) => [{ subUuid: `FanSystem:${i}`, sort: 'switchBinary', value: enumOn(pick(m, 'Power')) ? 'on' : 'off' }]
   },
@@ -172,6 +182,7 @@ const DEVICE_TYPES: DeviceTypeSpec[] = [
     soap: 'ReadyPowerShoutOffSwitch',
     rootDevice: 'switch',
     confirmed: false,
+    indexBase: 0,
     nickname: (i) => `대기전력 ${String(i + 1).padStart(2, '0')}`,
     toSubDevices: (m, i) => [{ subUuid: `ReadyPowerShoutOffSwitch:${i}`, sort: 'switchBinary', value: enumOn(pick(m, 'Power')) ? 'on' : 'off' }]
   },
@@ -179,6 +190,7 @@ const DEVICE_TYPES: DeviceTypeSpec[] = [
     soap: 'EnvSensor',
     rootDevice: 'measurementSensors',
     confirmed: false,
+    indexBase: 0,
     nickname: (i) => `환경센서 ${String(i + 1).padStart(2, '0')}`,
     toSubDevices: (m, i) => [
       { subUuid: `EnvSensor:${i}`, sort: 'co2', value: pick(m, 'co2') ?? '' },
@@ -293,22 +305,12 @@ export class LocalProvider implements SmartHomeProvider {
   // ---- SOAP -------------------------------------------------------------
 
   /**
-   * Issue one gSOAP 1.1 call to the device service and return the raw response
-   * body. `params` are serialized as typed int/string child elements in order.
+   * Build the gSOAP 1.1 envelope for `method` around an already-serialized inner
+   * body and send it to the device service (urn:cds) — via the home LAN (direct)
+   * or the complex forward proxy (relay). Returns the raw response body.
    */
-  private async soapCall(
-    method: string,
-    params: Array<{ name: string; value: string | number }>
-  ): Promise<string> {
+  private async sendEnvelope(method: string, innerBody: string): Promise<string> {
     const session = await this.ensureAuth()
-
-    const body = params
-      .map(p => {
-        const isInt = typeof p.value === 'number'
-        const type = isInt ? 'int' : 'string'
-        return `<${p.name} i:type="${type}">${xmlEscape(String(p.value))}</${p.name}>`
-      })
-      .join('')
 
     const envelope =
       '<v:Envelope xmlns:i="http://www.w3.org/2001/XMLSchema-instance" ' +
@@ -316,7 +318,7 @@ export class LocalProvider implements SmartHomeProvider {
       'xmlns:c="http://schemas.xmlsoap.org/soap/encoding/" ' +
       'xmlns:v="http://schemas.xmlsoap.org/soap/envelope/">' +
       `<v:Header /><v:Body><n0:${method} id="o0" c:root="1" xmlns:n0="${NS_DEVICE}">` +
-      `${body}</n0:${method}></v:Body></v:Envelope>`
+      `${innerBody}</n0:${method}></v:Body></v:Envelope>`
 
     const host = this.homeHostOverride ?? session.home
 
@@ -337,6 +339,25 @@ export class LocalProvider implements SmartHomeProvider {
       throw new Error(`SOAP ${method} failed (${res.status})${fault ? `: ${fault}` : ''}`)
     }
     return text
+  }
+
+  /**
+   * Issue one gSOAP 1.1 call whose params are serialized as typed int/string
+   * child elements in order. Used by get*Count / get*Item. set* uses a different
+   * wire format (a bare <in> struct, no type attributes); see serializeStruct.
+   */
+  private async soapCall(
+    method: string,
+    params: Array<{ name: string; value: string | number }>
+  ): Promise<string> {
+    const body = params
+      .map(p => {
+        const isInt = typeof p.value === 'number'
+        const type = isInt ? 'int' : 'string'
+        return `<${p.name} i:type="${type}">${xmlEscape(String(p.value))}</${p.name}>`
+      })
+      .join('')
+    return this.sendEnvelope(method, body)
   }
 
   /**
@@ -458,7 +479,8 @@ export class LocalProvider implements SmartHomeProvider {
       } catch {
         continue // this complex may not expose this device type
       }
-      for (let i = 0; i < count; i++) {
+      for (let n = 0; n < count; n++) {
+        const i = spec.indexBase + n
         let map: ItemMap = {}
         try {
           map = this.parseItemMap(await this.getItemXml(spec.soap, i))
@@ -466,6 +488,7 @@ export class LocalProvider implements SmartHomeProvider {
           continue
         }
         if (Object.keys(map).length === 0) continue
+        if (spec.isEmpty?.(map)) continue
         devices.push({
           rootUuid: `${spec.soap}:${i}`,
           rootDevice: spec.rootDevice,
@@ -488,66 +511,85 @@ export class LocalProvider implements SmartHomeProvider {
 
     if (soap === 'Boiler') return this.setBoiler(index, sd.sort, sd.value)
     if (soap === 'GasValve') {
-      // Safety: opening a gas valve remotely is never exposed. Lock only.
+      // Safety: opening a gas valve remotely is never exposed. Lock (close) only.
       if (sd.value === 'open') throw new Error('가스밸브 원격 열기는 지원하지 않습니다(안전).')
-      return this.setGeneric(soap, index, 'gasValveDo-Close', 'f-gasValveDo')
+      return this.setSwitch(soap, index, 'Close')
     }
-    // Light / FanSystem / ReadyPower: single power enum. func names the field.
-    const base = soap === 'FanSystem' ? 'fanSystemDo-Power' : `${lowerFirst(soap)}Power`
-    const val = `${base}-${sd.value === 'on' ? 'On' : 'Off'}`
-    const func = soap === 'FanSystem' ? 'f-fanSystemDo' : `f-${lowerFirst(soap)}Power`
-    return this.setGeneric(soap, index, val, func)
+    // Light / FanSystem / ReadyPower: a single on/off control enum.
+    return this.setSwitch(soap, index, sd.value === 'on' ? 'On' : 'Off')
   }
 
   /**
-   * set{Type} is a read-modify-write of the WHOLE item struct, not a single
-   * func int: fetch the current item, override the target field + `func`, and
-   * send every element back. Element names/enum values are string enums
-   * (e.g. boilerPower-On, func=f-boilerPower). The exact request serialization
-   * is NOT yet live-verified for set — reads are. Keep this behind a real test.
+   * set{Type} is a read-modify-write of the WHOLE item struct wrapped in <in>,
+   * NOT a single func int. Wire format proven live for Boiler:
+   *   - the struct is wrapped in a bare <in> element (no i:type),
+   *   - child elements carry NO type attribute (an i:type on them -> 500
+   *     "data type mismatch"),
+   *   - a property field (devBoilerProperty, ...) holds nested XML and must be
+   *     sent verbatim, not entity-escaped.
+   * We echo the exact elements and order the GET returned and override only the
+   * target field + func. Boiler is live-verified; other types reuse this same
+   * proven wire format with the control field read live (see setSwitch).
    */
   private async setBoiler(index: number, sort: string, value: string): Promise<void> {
     const m = this.parseItemMap(await this.getItemXml('Boiler', index))
     if (Object.keys(m).length === 0) throw new Error(`보일러 ${index} 조회 실패`)
 
-    let func = 'f-boilerPower'
     if (sort === 'thermostatMode') {
       m.boilerPower = value === 'off' ? 'boilerPower-Off' : 'boilerPower-On'
-      func = 'f-boilerPower'
+      m.func = 'f-boilerPower'
     } else if (sort === 'thermostatSetpoint') {
       m.boilerRequestedTemperature = String(parseInt(value, 10))
-      func = 'f-boilerRequestedTemperature'
+      m.func = 'f-boilerRequestedTemperature'
     } else {
       throw new Error(`보일러 미지원 명령: ${sort}`)
     }
-    m.func = func
-
-    // Serialize in the struct's declared order (from libsmartHomeDS.so).
-    const order = [
-      'order', 'dev', 'proto', 'intf', 'model', 'func', 'devBoilerProperty',
-      'boilerZoneName', 'boilerRequestedTemperature', 'boilerCurrentTemperature',
-      'boilerHeatingWaterTemperature', 'boilerPower', 'boilerHeatingPower',
-      'boilerOutMode', 'boilerDipSwitchMode', 'boilerDevError'
-    ]
-    const intEls = new Set([
-      'order', 'boilerRequestedTemperature', 'boilerCurrentTemperature', 'boilerHeatingWaterTemperature'
-    ])
-    const params = order
-      .filter(name => name in m)
-      .map(name => ({ name, value: intEls.has(name) ? parseInt(m[name] || '0', 10) : m[name] }))
-    await this.soapCall('setBoiler', params)
+    await this.sendEnvelope('setBoiler', this.serializeStruct(m))
   }
 
-  /** Single-element setter for on/off-style devices (unverified for set). */
-  private async setGeneric(soap: string, index: number, doValue: string, func: string): Promise<void> {
+  /**
+   * Toggle a single-control device (gas valve, light, fan, ready-power) by
+   * read-modify-write using the proven <in> wire format. The control element is
+   * detected from the live struct: it is the one whose value is self-prefixed
+   * (`<name>-<State>`, e.g. gvDo-Close, ...Power-On). If it can't be identified
+   * unambiguously we refuse rather than flip the wrong field. Boiler aside, this
+   * path is NOT yet live-verified.
+   */
+  private async setSwitch(soap: string, index: number, action: string): Promise<void> {
     const m = this.parseItemMap(await this.getItemXml(soap, index))
-    const params: Array<{ name: string; value: string | number }> = [{ name: 'order', value: index }]
-    if (m.dev) params.push({ name: 'dev', value: m.dev })
-    params.push({ name: 'func', value: func })
-    // Carry the chosen action value under a `*Do`/`*Power` element name if known.
-    const doKey = Object.keys(m).find(k => /Do$|Power$/.test(k)) ?? 'func'
-    params.push({ name: doKey, value: doValue })
-    await this.soapCall(`set${soap}`, params)
+    if (Object.keys(m).length === 0) throw new Error(`${soap} ${index} 조회 실패`)
+    const key = this.controlKey(m)
+    if (!key) throw new Error(`${soap} 제어 필드를 자동 판별하지 못했습니다(실기기 미검증).`)
+    m[key] = `${key}-${action}`
+    m.func = `f-${key}`
+    await this.sendEnvelope(`set${soap}`, this.serializeStruct(m))
+  }
+
+  /**
+   * The control element of a single-control struct: a non-structural field whose
+   * value is self-prefixed with its own name (`${key}-...`, e.g. gvDo-Close).
+   * Structural/status fields (dev, model, func, *Property, *DevError, *Name) are
+   * excluded. Returns undefined unless exactly one candidate exists.
+   */
+  private controlKey(m: ItemMap): string | undefined {
+    const structural = /^(order|dev|proto|intf|model|func)$|(Property|DevError|Error|ZoneName|Name)$/i
+    const cands = Object.keys(m).filter(k => !structural.test(k) && m[k].startsWith(`${k}-`))
+    return cands.length === 1 ? cands[0] : undefined
+  }
+
+  /**
+   * Serialize an item struct as the proven set wire format: a bare <in> wrapper,
+   * child elements in the map's (response) order, no type attributes, and any
+   * value that already contains markup (a nested property struct) sent verbatim.
+   */
+  private serializeStruct(m: ItemMap): string {
+    const body = Object.keys(m)
+      .map(name => {
+        const v = m[name]
+        return `<${name}>${v.includes('<') ? v : xmlEscape(v)}</${name}>`
+      })
+      .join('')
+    return `<in>${body}</in>`
   }
 
   // ---- CCTV (urn:cmds @ ls:29730) --------------------------------------

@@ -69,13 +69,41 @@ describe('LocalProvider.listDevices', () => {
     p.session = { code: 'c', ls: '1.2.3.4', home: '10.0.0.9', dong: '1', ho: '2', mac: '', ssl: false, raw: {} }
 
     const devices = await p.listDevices()
+    // Boiler is 1-based (order=0 is an empty placeholder), so Count=1 -> order 1.
     expect(devices).toHaveLength(1)
-    expect(devices[0]).toMatchObject({ rootUuid: 'Boiler:0', rootDevice: 'thermostat', nickname: '거실' })
+    expect(devices[0]).toMatchObject({ rootUuid: 'Boiler:1', rootDevice: 'thermostat', nickname: '거실' })
     expect(devices[0].subDevice).toEqual([
-      { subUuid: 'Boiler:0', sort: 'thermostatMode', value: 'heat' },
-      { subUuid: 'Boiler:0', sort: 'thermostatSetpoint', value: '22' },
-      { subUuid: 'Boiler:0', sort: 'thermostatCurrent', value: '21' }
+      { subUuid: 'Boiler:1', sort: 'thermostatMode', value: 'heat' },
+      { subUuid: 'Boiler:1', sort: 'thermostatSetpoint', value: '22' },
+      { subUuid: 'Boiler:1', sort: 'thermostatCurrent', value: '21' }
     ])
+  })
+
+  it('skips the empty order=0 boiler slot (no zoneName)', async () => {
+    mockFetch.mockImplementation(async (_url: string, init: any) => {
+      const body: string = init?.body ?? ''
+      const method = /<n0:(\w+)/.exec(body)?.[1] ?? ''
+      const order = /<order i:type="int">(\d+)<\/order>/.exec(body)?.[1]
+      if (method === 'getBoilerCount') return soapResponse('<out>1</out>')
+      if (method.endsWith('Count')) return soapResponse('<out>0</out>')
+      if (method === 'getBoilerItem') {
+        // order=0 is an empty slot (no zoneName, zero temps); order=1 is real.
+        return order === '1'
+          ? soapResponse('<return><order>1</order><boilerZoneName>안방</boilerZoneName>' +
+              '<boilerRequestedTemperature>23</boilerRequestedTemperature>' +
+              '<boilerCurrentTemperature>22</boilerCurrentTemperature>' +
+              '<boilerPower>boilerPower-On</boilerPower><func>f-boilerPower</func></return>')
+          : soapResponse('<return><order>0</order>' +
+              '<boilerRequestedTemperature>0</boilerRequestedTemperature>' +
+              '<boilerCurrentTemperature>0</boilerCurrentTemperature></return>')
+      }
+      return soapResponse('<out>0</out>')
+    })
+    const p = new LocalProvider('user', 'pass')
+    p.session = { code: 'c', ls: '1.2.3.4', home: '10.0.0.9', dong: '1', ho: '2', mac: '', ssl: false, raw: {} }
+    const devices = await p.listDevices()
+    expect(devices).toHaveLength(1)
+    expect(devices[0]).toMatchObject({ rootUuid: 'Boiler:1', nickname: '안방' })
   })
 
   it('getBoilerItem request carries a single <order> int (not in+dev)', async () => {
@@ -91,7 +119,8 @@ describe('LocalProvider.listDevices', () => {
     const p = new LocalProvider('user', 'pass')
     p.session = { code: 'c', ls: '1.2.3.4', home: '10.0.0.9', dong: '1', ho: '2', mac: '', ssl: false, raw: {} }
     await p.listDevices()
-    expect(itemBody).toContain('<order i:type="int">0</order>')
+    // Count=1 and boiler is 1-based, so the first (only) real item is order=1.
+    expect(itemBody).toContain('<order i:type="int">1</order>')
     expect(itemBody).not.toContain('<dev ')
     expect(itemBody).not.toContain('<in ')
   })
@@ -100,7 +129,7 @@ describe('LocalProvider.listDevices', () => {
 describe('LocalProvider.sendCommand', () => {
   beforeEach(() => mockFetch.mockReset())
 
-  it('setLight does a read-modify-write with string enums (order + func + power)', async () => {
+  it('setLight does an <in>-wrapped read-modify-write, detecting the control field', async () => {
     mockFetch.mockImplementation(async (_url: string, init: any) => {
       const body: string = init?.body ?? ''
       const method = /<n0:(\w+)/.exec(body)?.[1] ?? ''
@@ -125,9 +154,37 @@ describe('LocalProvider.sendCommand', () => {
 
     const setBody: string = mockFetch.mock.calls.at(-1)![1].body
     expect(setBody).toContain('<n0:setLight')
-    expect(setBody).toContain('<order i:type="int">3</order>')
-    expect(setBody).toContain('<func i:type="string">f-lightPower</func>')
-    expect(setBody).toContain('lightPower-On')
+    expect(setBody).toContain('<in>')
+    // Struct wire format: no per-element type attributes (an i:type -> 500).
+    expect(setBody).not.toContain('i:type=')
+    expect(setBody).toContain('<order>3</order>')
+    expect(setBody).toContain('<lightPower>lightPower-On</lightPower>')
+    expect(setBody).toContain('<func>f-lightPower</func>')
+  })
+
+  it('refuses setLight when no control field can be identified', async () => {
+    mockFetch.mockImplementation(async (_url: string, init: any) => {
+      const body: string = init?.body ?? ''
+      const method = /<n0:(\w+)/.exec(body)?.[1] ?? ''
+      if (method === 'getLightItem') {
+        // Disconnected light: only structural/status fields, no self-prefixed enum.
+        return soapResponse(
+          '<return><dev>light</dev><order>1</order>' +
+          '<lightZoneName>거실</lightZoneName><lightDevError>devError-light-DisConnect</lightDevError></return>'
+        )
+      }
+      return soapResponse('<out>1</out>')
+    })
+    const p = new LocalProvider('user', 'pass')
+    p.session = { code: 'c', ls: '1.2.3.4', home: '10.0.0.9', dong: '1', ho: '2', mac: '', ssl: false, raw: {} }
+    await expect(
+      p.sendCommand({
+        rootUuid: 'Light:1',
+        rootDevice: 'switch',
+        nickname: '거실 조명',
+        subDevice: [{ subUuid: '7', sort: 'switchBinary', value: 'on' }]
+      })
+    ).rejects.toThrow(/제어 필드|미검증/)
   })
 
   it('refuses to open a gas valve (safety) without any SOAP call', async () => {
@@ -153,10 +210,13 @@ describe('LocalProvider.sendCommand', () => {
       if (method === 'getBoilerItem') {
         return soapResponse(
           '<return xsi:type="ns:boiler"><dev>boiler</dev><proto>protoCommax</proto>' +
-          '<intf>intfRS485</intf><order>0</order><boilerZoneName>거실</boilerZoneName>' +
+          '<intf>intfRS485</intf><order>2</order><model>model-boiler-Rinnai</model>' +
+          '<func>f-boilerPower</func>' +
+          '<devBoilerProperty><rs485><cmd>a1</cmd></rs485></devBoilerProperty>' +
+          '<boilerZoneName>거실</boilerZoneName>' +
           '<boilerRequestedTemperature>22</boilerRequestedTemperature>' +
-          '<boilerCurrentTemperature>21</boilerCurrentTemperature><model>model-boiler-Rinnai</model>' +
-          '<boilerPower>boilerPower-Off</boilerPower><func>f-boilerPower</func></return>'
+          '<boilerCurrentTemperature>21</boilerCurrentTemperature>' +
+          '<boilerPower>boilerPower-Off</boilerPower></return>'
         )
       }
       return soapResponse('<out>1</out>')
@@ -165,18 +225,24 @@ describe('LocalProvider.sendCommand', () => {
     p.session = { code: 'c', ls: '1.2.3.4', home: '10.0.0.9', dong: '1', ho: '2', mac: '', ssl: false, raw: {} }
 
     await p.sendCommand({
-      rootUuid: 'Boiler:0',
+      rootUuid: 'Boiler:2',
       rootDevice: 'thermostat',
       nickname: '보일러',
-      subDevice: [{ subUuid: 'Boiler:0', sort: 'thermostatSetpoint', value: '24' }]
+      subDevice: [{ subUuid: 'Boiler:2', sort: 'thermostatSetpoint', value: '24' }]
     })
 
     const setBody: string = mockFetch.mock.calls.at(-1)![1].body
     expect(setBody).toContain('<n0:setBoiler')
-    expect(setBody).toContain('<order i:type="int">0</order>')
-    expect(setBody).toContain('<boilerRequestedTemperature i:type="int">24</boilerRequestedTemperature>')
-    expect(setBody).toContain('<func i:type="string">f-boilerRequestedTemperature</func>')
-    expect(setBody).toContain('<boilerZoneName i:type="string">거실</boilerZoneName>')
+    expect(setBody).toContain('<in>')
+    // No per-element type attributes anywhere in the struct (an i:type -> 500).
+    expect(setBody).not.toContain('i:type=')
+    expect(setBody).toContain('<order>2</order>')
+    expect(setBody).toContain('<boilerRequestedTemperature>24</boilerRequestedTemperature>')
+    expect(setBody).toContain('<func>f-boilerRequestedTemperature</func>')
+    expect(setBody).toContain('<boilerZoneName>거실</boilerZoneName>')
+    // devBoilerProperty holds nested XML and must be sent verbatim, not escaped.
+    expect(setBody).toContain('<devBoilerProperty><rs485><cmd>a1</cmd></rs485></devBoilerProperty>')
+    expect(setBody).not.toContain('&lt;rs485&gt;')
   })
 })
 
@@ -201,6 +267,9 @@ describe('LocalProvider relay transport (urn:cds forward proxy)', () => {
         const raw = Buffer.concat(bufs).toString('utf8')
         const sep = raw.indexOf('\r\n\r\n')
         if (sep < 0) return
+        // Wait for the full body: the POST payload may arrive after the headers.
+        const len = parseInt(/content-length:\s*(\d+)/i.exec(raw.slice(0, sep))?.[1] ?? '0', 10)
+        if (Buffer.byteLength(raw.slice(sep + 4), 'utf8') < len) return
         firstLines.push(raw.split('\r\n')[0])
         const method = /<n0:(\w+)/.exec(raw.slice(sep + 4))?.[1] ?? ''
         const inner =
